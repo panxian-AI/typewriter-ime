@@ -30,7 +30,7 @@ except ImportError:          # 无 tkinter 时仍可用命令行模式
     tk = ttk = None
 
 APP_NAME = "逐字输入器"
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 
 # ─────────────────────────── Win32 底层 ───────────────────────────
 
@@ -99,6 +99,13 @@ user32.SendInput.restype = wt.UINT
 user32.GetForegroundWindow.restype = wt.HWND
 user32.GetAncestor.argtypes = (wt.HWND, wt.UINT)
 user32.GetAncestor.restype = wt.HWND
+user32.GetWindowLongPtrW.argtypes = (wt.HWND, ctypes.c_int)
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = (wt.HWND, ctypes.c_int, ctypes.c_ssize_t)
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000      # 鼠标能点，但抢不到键盘焦点
+WS_EX_TOOLWINDOW = 0x00000080      # 不进任务栏 / Alt+Tab
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32.OpenClipboard.argtypes = (wt.HWND,)
@@ -471,6 +478,7 @@ class TypeWriterApp:
 
         self._build_ui()
         self.root_hwnd = user32.GetAncestor(self.root.winfo_id(), GA_ROOT)
+        self._build_float_bar()      # 始终置顶的 F8/F9 控制条
 
         self._tick()
         self.text.focus_set()
@@ -547,7 +555,8 @@ class TypeWriterApp:
         self.lbl_count = tk.Label(row, text="0 字符 · 预计 0.0 秒", bg=BG, fg=DIM,
                                   font=(UI_FONT, 9))
         self.lbl_count.pack(side="left")
-        for txt, cmd in (("清空", self.clear_text), ("读取剪贴板", self.from_clipboard)):
+        for txt, cmd in (("悬浮条", self.toggle_float_bar),
+                         ("清空", self.clear_text), ("读取剪贴板", self.from_clipboard)):
             tk.Button(row, text=txt, command=cmd, bg=BG, fg=SUB,
                       activebackground=PANEL, activeforeground=TEXT,
                       relief="flat", bd=0, font=(UI_FONT, 9),
@@ -764,6 +773,84 @@ class TypeWriterApp:
             self._refresh_estimate()
             self._status(f"已从剪贴板读取 {len(data)} 个字符")
 
+    # ---------------- 悬浮控制条（F8 / F9） ----------------
+
+    def _build_float_bar(self):
+        """始终置顶的小控制条：按钮作用等同键盘 F8 / F9。
+
+        关键：设 WS_EX_NOACTIVATE —— 鼠标能点，但不会把键盘焦点从
+        目标窗口抢过来，否则倒计时结束后文字会打进悬浮条自己。
+        """
+        fb = tk.Toplevel(self.root)
+        fb.overrideredirect(True)          # 无边框 / 无标题栏
+        fb.attributes("-topmost", True)    # 永远压在其他窗口上面
+        fb.configure(bg=BORDER)
+        self.float_bar = fb
+        self.float_visible = True
+
+        inner = tk.Frame(fb, bg=PANEL, padx=5, pady=5)
+        inner.pack(fill="both", expand=True)
+
+        self.float_start = tk.Button(
+            inner, text="▶", command=self.toggle_start,
+            bg=ACCENT, fg="#0d1118", activebackground=ACCENT_HOVER,
+            activeforeground="#0d1118", relief="flat", bd=0,
+            font=(UI_FONT, 12, "bold"), cursor="hand2", width=3, pady=2,
+        )
+        self.float_start.pack(side="left", padx=(0, 3))
+
+        self.float_stop = tk.Button(
+            inner, text="■", command=self.stop,
+            bg=PANEL, fg=SUB, activebackground="#33373f", activeforeground=TEXT,
+            relief="flat", bd=0, font=(UI_FONT, 11), cursor="hand2",
+            width=3, pady=2, state="disabled",
+        )
+        self.float_stop.pack(side="left", padx=(0, 3))
+
+        # 悬浮条上的状态字（显示进度/状态，也当拖动把手）
+        self.float_label = tk.Label(
+            inner, text="F8 开始", bg=PANEL, fg=DIM,
+            font=(UI_FONT, 8), cursor="fleur", padx=2,
+        )
+        self.float_label.pack(side="left")
+
+        for w in (fb, inner, self.float_label):
+            w.bind("<ButtonPress-1>", self._float_drag_start)
+            w.bind("<B1-Motion>", self._float_drag_move)
+
+        # 初始位置：主窗口右上方外侧
+        self.root.update_idletasks()
+        x = self.root.winfo_x() + self.root.winfo_width() + 12
+        y = self.root.winfo_y() + 40
+        sw, sh = fb.winfo_screenwidth(), fb.winfo_screenheight()
+        x, y = max(0, min(x, sw - fb.winfo_reqwidth() - 10)), max(0, min(y, sh - 80))
+        fb.geometry(f"+{x}+{y}")
+
+        # 关键：让这个窗口永不获得键盘焦点
+        try:
+            hwnd = user32.GetAncestor(fb.winfo_id(), GA_ROOT)
+            ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongPtrW(
+                hwnd, GWL_EXSTYLE,
+                ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            )
+        except Exception:
+            pass
+
+    def _float_drag_start(self, event):
+        self._float_origin = (event.x_root, event.y_root,
+                              self.float_bar.winfo_x(), self.float_bar.winfo_y())
+
+    def _float_drag_move(self, event):
+        if not hasattr(self, "_float_origin"):
+            return
+        x0, y0, wx, wy = self._float_origin
+        self.float_bar.geometry(f"+{wx + event.x_root - x0}+{wy + event.y_root - y0}")
+
+    def toggle_float_bar(self):
+        self.float_visible = not self.float_visible
+        self.float_bar.withdraw() if not self.float_visible else self.float_bar.deiconify()
+
     # ---------------- 状态显示 ----------------
 
     def _status(self, msg: str, color: str = DIM):
@@ -784,12 +871,20 @@ class TypeWriterApp:
         if state == "running":
             self.btn_start.configure(text="⏸  暂停    F8")
             self.btn_stop.configure(state="normal", fg=TEXT)
+            float_main, float_label, float_stop = "⏸", "输入中", "normal"
         elif state == "paused":
             self.btn_start.configure(text="▶  继续    F8")
             self.btn_stop.configure(state="normal", fg=TEXT)
+            float_main, float_label, float_stop = "▶", "已暂停", "normal"
         else:
             self.btn_start.configure(text="▶  开始输入    F8")
             self.btn_stop.configure(state="disabled", fg=SUB)
+            float_main, float_label, float_stop = "▶", "F8 开始", "disabled"
+
+        if hasattr(self, "float_start"):
+            self.float_start.configure(text=float_main)
+            self.float_label.configure(text=float_label)
+            self.float_stop.configure(state=float_stop)
 
     # ---------------- 定时器：进度 + 全局热键 ----------------
 
